@@ -4,35 +4,42 @@
 
 /**
  * ============================================================
- *  每日双语圣经 · 免配置自动同步加载器（多人分享版）
- * ------------------------------------------------------------
- *  【已完成作者直链绑定】
+ *  每日双语圣经 · 免配置自动同步加载器 (v1.3 官方原生模块版)
  *  仓库：https://github.com/Aaronwang5210/daily-bible-widget
- *
- *  【所有人使用方式】
- *  - 不用注册 GitHub、不用上传文件、不用改任何链接！
- *  - 只需把本脚本放进 Scriptable，桌面添加小组件并选中即可
- *  - 只要手机联网，作者在 GitHub 更新后，所有人的手机都会自动同步
- *  - 没网时自动使用本地缓存，照常显示不白屏
  * ============================================================
  */
 
 const REMOTE_URL = "https://raw.githubusercontent.com/Aaronwang5210/daily-bible-widget/main/DailyBibleWidget.js";
-
-const CACHE_FILE = "DailyBibleWidget_cache.js";
+const MODULE_NAME = "DailyBibleWidget_remote";
+const MODULE_FILE = `${MODULE_NAME}.js`;
 const META_FILE = "DailyBibleWidget_meta.json";
-const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 桌面静默检查间隔：6 小时
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 桌面每 6 小时静默检查一次
 
-function getCacheBustedUrl(baseUrl) {
-  const sep = baseUrl.includes("?") ? "&" : "?";
-  // 防止 CDN 缓存导致作者刚改完拉不到最新版
-  return `${baseUrl}${sep}t=${Date.now()}`;
+async function showAlert(title, message) {
+  console.log(`[${title}] ${message}`);
+  if (config.runsInWidget) {
+    const w = new ListWidget();
+    w.setPadding(16, 16, 16, 16);
+    const t = w.addText(title);
+    t.font = Font.boldSystemFont(13);
+    w.addSpacer(6);
+    const m = w.addText(message);
+    m.font = Font.regularSystemFont(11);
+    m.textColor = Color.gray();
+    Script.setWidget(w);
+  } else {
+    const a = new Alert();
+    a.title = title;
+    a.message = message;
+    a.addAction("好的");
+    await a.present();
+  }
 }
 
-async function fetchLatestCode(forceCheck) {
+async function syncFromGitHub(forceCheck) {
   const fm = FileManager.local();
   const dir = fm.documentsDirectory();
-  const cachePath = fm.joinPath(dir, CACHE_FILE);
+  const modulePath = fm.joinPath(dir, MODULE_FILE);
   const metaPath = fm.joinPath(dir, META_FILE);
 
   let lastCheck = 0;
@@ -40,71 +47,66 @@ async function fetchLatestCode(forceCheck) {
     try {
       const meta = JSON.parse(fm.readString(metaPath));
       lastCheck = meta.lastCheck || 0;
-    } catch (e) {
-      lastCheck = 0;
-    }
+    } catch (e) {}
   }
 
-  const hasCache = fm.fileExists(cachePath);
-  const needCheck =
-    !hasCache ||
-    forceCheck ||
-    (Date.now() - lastCheck > UPDATE_INTERVAL_MS);
+  const hasLocal = fm.fileExists(modulePath);
+  const needCheck = !hasLocal || forceCheck || (Date.now() - lastCheck > UPDATE_INTERVAL_MS);
 
   if (needCheck) {
     try {
-      const req = new Request(getCacheBustedUrl(REMOTE_URL));
-      req.timeoutInterval = 12;
-      req.headers = { "Cache-Control": "no-cache" };
-      const code = await req.loadString();
+      const req = new Request(`${REMOTE_URL}?t=${Date.now()}`);
+      req.timeoutInterval = 8;
+      const rawCode = await req.loadString();
+      const status = req.response ? req.response.statusCode : 0;
+      console.log(`GitHub 响应状态: ${status}, 字符数: ${rawCode ? rawCode.length : 0}`);
 
-      // 安全校验：确认拿到的是真正的圣经小组件 JS，而不是 404 网页
-      if (code && code.includes("VERSES") && code.includes("buildWidget")) {
-        fm.writeString(cachePath, code);
+      if (rawCode && rawCode.includes("VERSES") && rawCode.includes("buildWidget")) {
+        // 将末尾的 await main(); 改为导出模块，交给 Scriptable 原生 importModule 运行
+        const moduleCode = rawCode.replace(
+          /(await\s+)?main\s*\(\s*\)\s*;?\s*$/,
+          "module.exports = { main };\n"
+        );
+        fm.writeString(modulePath, moduleCode);
         fm.writeString(metaPath, JSON.stringify({ lastCheck: Date.now() }));
-        return code;
+        return { ok: true, source: "github" };
       }
-    } catch (e) {
-      // 网络失败或超时时，静默回退到本地已缓存版本
+      if (!hasLocal) {
+        return { ok: false, reason: `HTTP ${status}：下载内容不完整，请确认 GitHub 文件名是 DailyBibleWidget.js 且代码完整。` };
+      }
+    } catch (err) {
+      console.log("同步失败: " + String(err));
+      if (!hasLocal) {
+        return { ok: false, reason: `网络无法连接到 GitHub：\n${String(err)}` };
+      }
     }
   }
 
-  if (hasCache) {
-    return fm.readString(cachePath);
-  }
-  return null;
+  return hasLocal
+    ? { ok: true, source: "cache" }
+    : { ok: false, reason: "本地没有缓存且网络不可用。" };
 }
 
-async function run() {
-  // 在 App 内手动点开 / 点桌面小组件时，立即向 GitHub 检查一次最新版
-  const forceCheck = !config.runsInWidget;
-  const code = await fetchLatestCode(forceCheck);
-
-  if (!code) {
-    const w = new ListWidget();
-    w.setPadding(16, 16, 16, 16);
-    const title = w.addText("尚未连接到云端经文");
-    title.font = Font.boldSystemFont(14);
-    w.addSpacer(6);
-    const tip = w.addText(
-      "首次使用需要联网下载最新经文与风格，请确认网络畅通，且 GitHub 仓库中已保存 DailyBibleWidget.js。"
-    );
-    tip.font = Font.regularSystemFont(12);
-    tip.textColor = Color.gray();
-
-    if (config.runsInWidget) {
-      Script.setWidget(w);
-    } else {
-      await w.presentMedium();
+async function runLoader() {
+  try {
+    const sync = await syncFromGitHub(!config.runsInWidget);
+    if (!sync.ok) {
+      await showAlert("同步失败", sync.reason);
+      return;
     }
+
+    const remote = importModule(MODULE_NAME);
+    if (!remote || typeof remote.main !== "function") {
+      await showAlert("模块加载失败", "请确认 GitHub 上的 DailyBibleWidget.js 末尾包含 main() 函数。");
+      return;
+    }
+
+    await remote.main();
+  } catch (err) {
+    await showAlert("运行出错", String(err));
+  } finally {
     Script.complete();
-    return;
   }
-
-  // 安全执行云端代码（支持 DailyBibleWidget.js 末尾的 await main();）
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const executor = new AsyncFunction(code);
-  await executor();
 }
 
-await run();
+await runLoader();
