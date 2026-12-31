@@ -4,7 +4,7 @@
 
 /**
  * ============================================================
- *  每日双语圣经桌面小组件 · ESV 典藏版 (v2.0)
+ *  每日双语圣经桌面小组件 · ESV 典藏版 (v2.1 语音互动版)
  *  适用于 iPhone / iPad 的 Scriptable App（免费）
  * ------------------------------------------------------------
  *  核心特性：
@@ -1119,7 +1119,16 @@ function buildWidget(family, verseIndex) {
     const enDateLabel = footer.addText(dateInfo.enDate);
     enDateLabel.font = Font.mediumSystemFont(10);
     enDateLabel.textColor = new Color(style.textSecondary, 0.75);
+    footer.addSpacer(8);
   }
+
+  // 右下角小喇叭视觉标识（点击小组件可朗读中英文经文）
+  const speakerBadge = footer.addStack();
+  speakerBadge.backgroundColor = new Color(style.badgeBg, style.badgeAlpha);
+  speakerBadge.cornerRadius = 9;
+  speakerBadge.setPadding(2, 6, 2, 6);
+  const speakerIcon = speakerBadge.addText("🔊");
+  speakerIcon.font = Font.systemFont(isSmall ? 9 : 10);
 
   // 次日零点后自动刷新
   const nextMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1, 0, 5, 0);
@@ -1128,12 +1137,69 @@ function buildWidget(family, verseIndex) {
   return { widget, verse, style, theme };
 }
 
-// ==================== 7. 主入口：桌面运行 & 清爽互动菜单 ====================
+// ==================== 7. 语音朗读与当日切换状态 ====================
+const STATE_FILE = "DailyBibleWidget_state.json";
+
+function getTodayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function loadSavedIndex(todayIndex) {
+  try {
+    const fm = FileManager.local();
+    const path = fm.joinPath(fm.documentsDirectory(), STATE_FILE);
+    if (!fm.fileExists(path)) return todayIndex;
+    const data = JSON.parse(fm.readString(path));
+    // 只有同一天的手动切换才生效，次日零点自动恢复每日轮换
+    if (data && data.date === getTodayKey() && typeof data.index === "number") {
+      return data.index;
+    }
+  } catch (e) {}
+  return todayIndex;
+}
+
+function saveIndexForToday(index) {
+  try {
+    const fm = FileManager.local();
+    const path = fm.joinPath(fm.documentsDirectory(), STATE_FILE);
+    fm.writeString(path, JSON.stringify({ date: getTodayKey(), index }));
+  } catch (e) {}
+}
+
+function clearSavedIndex() {
+  try {
+    const fm = FileManager.local();
+    const path = fm.joinPath(fm.documentsDirectory(), STATE_FILE);
+    if (fm.fileExists(path)) fm.remove(path);
+  } catch (e) {}
+}
+
+function getSpeechText(verse) {
+  return `${verse.zh}。${verse.refZh}。`;
+}
+
+async function speakVerse(verse) {
+  try {
+    // 依次朗读中文和英文（完全离线，使用 iPhone 系统内置语音）
+    Speech.speak(getSpeechText(verse));
+    // 稍作停顿后再读英文 ESV（部分版本 iOS 支持队列朗读）
+    Speech.speak(`${verse.en}. ${verse.refEn}.`);
+  } catch (e) {
+    const err = new Alert();
+    err.title = "无法朗读";
+    err.message = `请在 iPhone 设置中确认已允许语音朗读。\n${String(e)}`;
+    err.addAction("好的");
+    await err.present();
+  }
+}
+
+// ==================== 8. 主入口：桌面运行 & 语音互动菜单 ====================
 async function main() {
   const todayIndex = getDayOfYear(new Date()) - 1;
   const param = (args.widgetParameter || "").trim().toLowerCase();
 
-  let activeIndex = todayIndex;
+  let activeIndex = loadSavedIndex(todayIndex);
   if (param === "random") {
     activeIndex = Math.floor(Math.random() * VERSES.length);
   } else if (param !== "" && !isNaN(Number(param))) {
@@ -1147,33 +1213,48 @@ async function main() {
     return;
   }
 
-  // 点击小组件或在 App 内运行：清爽菜单
-  const verse = VERSES[activeIndex % VERSES.length];
+  const safeIdx = ((activeIndex % VERSES.length) + VERSES.length) % VERSES.length;
+  const verse = VERSES[safeIdx];
   const style = STYLES[verse.style];
   const theme = THEMES[verse.theme];
 
   const menu = new Alert();
   menu.title = "每日双语圣经 · ESV";
   menu.message = `主题：${theme.zh} | 风格：${style.name}\n${verse.refZh} · ${verse.refEn}`;
-  menu.addAction("随机抽一节经文卡（换经文+风格）");
-  menu.addAction("预览今日大号小组件（含今日默想）");
-  menu.addAction("预览今日中号小组件");
-  menu.addAction("按主题抽经文（平安/力量/智慧…）");
-  menu.addAction("复制今日中英文经文与默想");
+  menu.addAction("🔊 朗读当前经文（中文 + 英文）");
+  menu.addAction("🎲 换一节新经文与风格（同步到桌面）");
+  menu.addAction("🎨 预览并切换 14 种背景风格");
+  menu.addAction("🏷️ 按主题抽经文（平安/力量/智慧…）");
+  menu.addAction("👀 预览大号小组件（含今日默想）");
+  menu.addAction("📋 复制中英文经文与默想");
+  menu.addAction("🔄 恢复今天默认的每日经文");
   menu.addCancelAction("关闭");
 
   const choice = await menu.presentSheet();
 
   if (choice === 0) {
-    const randIdx = Math.floor(Math.random() * VERSES.length);
+    await speakVerse(verse);
+  } else if (choice === 1) {
+    let randIdx = Math.floor(Math.random() * VERSES.length);
+    if (randIdx === safeIdx) randIdx = (randIdx + 1) % VERSES.length;
+    saveIndexForToday(randIdx);
     const { widget } = buildWidget("large", randIdx);
     await widget.presentLarge();
-  } else if (choice === 1) {
-    const { widget } = buildWidget("large", activeIndex);
-    await widget.presentLarge();
   } else if (choice === 2) {
-    const { widget } = buildWidget("medium", activeIndex);
-    await widget.presentMedium();
+    const styleKeys = Object.keys(STYLES);
+    const sMenu = new Alert();
+    sMenu.title = "选择背景风格（共 14 种）";
+    styleKeys.forEach(k => sMenu.addAction(`${STYLES[k].name} · ${STYLES[k].enName}`));
+    sMenu.addCancelAction("返回");
+    const sChoice = await sMenu.presentSheet();
+    if (sChoice >= 0 && sChoice < styleKeys.length) {
+      const targetStyle = styleKeys[sChoice];
+      const matches = VERSES.map((v, i) => ({ v, i })).filter(item => item.v.style === targetStyle);
+      const picked = matches[Math.floor(Math.random() * matches.length)];
+      saveIndexForToday(picked.i);
+      const { widget } = buildWidget("large", picked.i);
+      await widget.presentLarge();
+    }
   } else if (choice === 3) {
     const themeKeys = Object.keys(THEMES);
     const tMenu = new Alert();
@@ -1183,21 +1264,27 @@ async function main() {
     const tChoice = await tMenu.presentSheet();
     if (tChoice >= 0 && tChoice < themeKeys.length) {
       const selectedKey = themeKeys[tChoice];
-      const matches = VERSES
-        .map((v, i) => ({ v, i }))
-        .filter(item => item.v.theme === selectedKey);
+      const matches = VERSES.map((v, i) => ({ v, i })).filter(item => item.v.theme === selectedKey);
       const picked = matches[Math.floor(Math.random() * matches.length)];
+      saveIndexForToday(picked.i);
       const { widget } = buildWidget("large", picked.i);
       await widget.presentLarge();
     }
   } else if (choice === 4) {
+    const { widget } = buildWidget("large", safeIdx);
+    await widget.presentLarge();
+  } else if (choice === 5) {
     Pasteboard.copy(
       `${verse.zh}\n${verse.en}\n—— ${verse.refZh} / ${verse.refEn} (ESV)\n\n默想：${verse.devotional}`
     );
     const done = new Alert();
-    done.title = "已复制今日经文与默想";
+    done.title = "已复制中英文经文与默想";
     done.addAction("好的");
     await done.present();
+  } else if (choice === 6) {
+    clearSavedIndex();
+    const { widget } = buildWidget("large", todayIndex);
+    await widget.presentLarge();
   }
 
   Script.complete();
